@@ -11,3 +11,9 @@ eval_bundle/
 # Local setup
 CLAUDE.md
 wandb/
+
+# nanoMoR
+.DS_Store
+hypothesis_log.md
+out/
+/tmp/nanomor*.log
