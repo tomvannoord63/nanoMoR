@@ -345,21 +345,21 @@ def main():
             model.train()
 
             entropy = diag["routing_entropy"]
-            dead = diag["dead_token_ratio"]
+            pos_bias = diag["position_bias"]
             balance = diag["expert_load_balance"]
             aux = diag["aux_loss"]
 
             print0(f"step {step:05d}: val_loss={val_loss:.4f} | "
                    f"routing_entropy={entropy:.4f} | "
-                   f"dead_ratio={dead:.4f} | "
+                   f"pos_bias={pos_bias:.4f} | "
                    f"aux_loss={aux:.6f}")
-            print0(f"ROUTING_DIAG: entropy={entropy:.4f} dead={dead:.4f} "
+            print0(f"ROUTING_DIAG: entropy={entropy:.4f} pos_bias={pos_bias:.4f} "
                    f"balance={[f'{b:.2f}' for b in balance]}")
 
             if wandb_run:
                 log_dict = {
                     "step": step, "val/loss": val_loss,
-                    "routing/entropy": entropy, "routing/dead_ratio": dead,
+                    "routing/entropy": entropy, "routing/pos_bias": pos_bias,
                     "routing/aux_loss": aux,
                 }
                 for i, b in enumerate(balance):
@@ -375,8 +375,8 @@ def main():
             # Verify routing health
             assert diag["routing_entropy"] > 0.01, \
                 f"SMOKE TEST FAILED: Router entropy collapsed ({diag['routing_entropy']:.6f})"
-            assert diag["dead_token_ratio"] < 0.5, \
-                f"SMOKE TEST FAILED: Too many dead tokens ({diag['dead_token_ratio']:.4f})"
+            assert 0.2 < diag["position_bias"] < 0.8, \
+                f"SMOKE TEST FAILED: Router has extreme positional bias ({diag['position_bias']:.4f})"
             # Verify return_intermediates
             model.eval()
             with torch.no_grad():
@@ -416,12 +416,12 @@ def main():
         # --- Logging ---
         if step % cfg.log_interval == 0:
             tok_per_sec = B * T * cfg.gradient_accumulation_steps / dt
-            t_entropy = diag["routing_entropy"]
-            t_dead    = diag["dead_token_ratio"]
-            t_aux     = diag["aux_loss"]
+            t_entropy  = diag["routing_entropy"]
+            t_pos_bias = diag["position_bias"]
+            t_aux      = diag["aux_loss"]
             print0(f"step {step:05d}: train_loss={train_loss.item():.4f} | "
                    f"lr={lr:.2e} | dt={dt*1000:.0f}ms | tok/s={tok_per_sec:,.0f} | "
-                   f"entropy={t_entropy:.4f} | dead={t_dead:.4f} | aux={t_aux:.6f}")
+                   f"entropy={t_entropy:.4f} | pos_bias={t_pos_bias:.4f} | aux={t_aux:.6f}")
 
             if wandb_run:
                 wandb_run.log({
@@ -430,7 +430,7 @@ def main():
                     "train/lr": lr,
                     "train/tok_per_sec": tok_per_sec,
                     "train/routing_entropy": t_entropy,
-                    "train/dead_ratio": t_dead,
+                    "train/pos_bias": t_pos_bias,
                     "train/aux_loss": t_aux,
                 })
 

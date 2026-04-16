@@ -8,8 +8,8 @@ n_head = 9
 n_embd = 576
 
 # Training
-batch_size = 16
-gradient_accumulation_steps = 8
+batch_size = 4
+gradient_accumulation_steps = 32   # effective batch = 128 (4*32=128, same as before)
 learning_rate = 3e-4
 max_iters = 10000
 warmup_iters = 500

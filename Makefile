@@ -1,4 +1,4 @@
-.PHONY: smoke train-mor train-vanilla agent-run result routing status multi-seed
+.PHONY: smoke train-mor train-vanilla agent-run result routing status status-vanilla multi-seed
 
 # Defaults
 CONFIG ?= configs/mor_135m.py
@@ -8,7 +8,7 @@ STEPS ?= 10000
 
 # MPS memory: allow exceeding the hard ceiling (uses swap rather than crashing)
 # Safe to remove on machines with plenty of headroom.
-MPS_ENV = NANOCHAT_DTYPE=bfloat16 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0
+MPS_ENV = NANOCHAT_DTYPE=bfloat16 PYTORCH_MPS_HIGH_WATERMARK_RATIO=0.0 PYTHONUNBUFFERED=1
 
 smoke:
 	$(MPS_ENV) uv run python train.py --config $(CONFIG) --device $(DEVICE) \
@@ -37,6 +37,9 @@ routing:
 
 status:
 	@tail -20 /tmp/nanomor-experiment.log
+
+status-vanilla:
+	@tail -20 /tmp/nanomor-vanilla.log
 
 multi-seed:
 	for SEED in 42 1 7; do \

@@ -172,17 +172,12 @@ class MoRAttention(nn.Module):
         k = k.transpose(1, 2)
         v = v.transpose(1, 2)
 
-        # Causal mask from original positions.
-        # For full-sequence layers position_ids is a plain arange so this
-        # produces the standard lower-triangular mask.  For recursion layers
-        # the active tokens may be non-contiguous — the mask ensures a token
-        # at original position 7 can attend to position 3 but not 12.
-        pos = position_ids[0]  # [T] — same across batch (expert-choice)
-        causal_mask = pos.unsqueeze(0) >= pos.unsqueeze(1)  # [T, T]
-        y = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=causal_mask.unsqueeze(0).unsqueeze(0),  # [1, 1, T, T]
-        )
+        # is_causal=True is safe because active_indices come from
+        # active_mask.nonzero(), which returns indices in ascending order.
+        # Active tokens are therefore always in position order, so the standard
+        # lower-triangular causal mask is correct.  This also enables Flash
+        # Attention, which gives a large speedup over explicit mask SDPA.
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
 
         y = y.transpose(1, 2).contiguous().view(B, T, -1)
         y = self.c_proj(y)
@@ -406,7 +401,8 @@ class MoRTransformer(nn.Module):
 
         total_aux_loss: torch.Tensor | float = 0.0
         all_scores: List[torch.Tensor] = []
-        depth_fractions: List[float] = []
+        depth_fractions: List[float] = []   # fraction of T tokens that PASS each router
+        selected_pos_means: List[float] = []  # mean fractional position of kept tokens
         intermediates: List[torch.Tensor] = []
 
         for r in range(self.config.Nr):
@@ -444,7 +440,10 @@ class MoRTransformer(nn.Module):
             if aux_loss is not None:
                 total_aux_loss = total_aux_loss + aux_loss
             all_scores.append(scores.detach())
-            depth_fractions.append(T_active / T)
+            # depth_fractions: fraction of T that CONTINUE after this router
+            depth_fractions.append(kept_global.shape[0] / T)
+            # position_bias: mean fractional position of kept tokens (0.5 = uniform)
+            selected_pos_means.append(kept_global.float().mean().item() / T)
 
             if return_intermediates:
                 intermediates.append(x_active.detach())
@@ -474,7 +473,7 @@ class MoRTransformer(nn.Module):
         diagnostics = {
             "aux_loss": total_aux_loss.item() if isinstance(total_aux_loss, torch.Tensor) else 0.0,
             "routing_entropy": _compute_routing_entropy(all_scores),
-            "dead_token_ratio": _compute_dead_token_ratio(all_scores),
+            "position_bias": _compute_position_bias(selected_pos_means),
             "expert_load_balance": depth_fractions,
         }
         if return_intermediates:
@@ -543,12 +542,15 @@ def _compute_routing_entropy(all_scores: List[torch.Tensor]) -> float:
     return sum(entropies) / len(entropies)
 
 
-def _compute_dead_token_ratio(all_scores: List[torch.Tensor]) -> float:
-    """Fraction of tokens with score < 0.5 at the final recursion step.
+def _compute_position_bias(selected_pos_means: List[float]) -> float:
+    """Mean fractional position of selected tokens across all recursion steps.
 
-    Target: < 5%.  High values → positional bias in the router.
+    0.5 = perfectly uniform (no positional bias).
+    Near 0 = router preferentially selects early tokens.
+    Near 1 = router preferentially selects late tokens.
+    Deviation from 0.5 indicates positional bias; content-based routing
+    should stay close to 0.5 throughout training.
     """
-    if not all_scores:
-        return 0.0
-    final = all_scores[-1]
-    return (final < 0.5).float().mean().item()
+    if not selected_pos_means:
+        return 0.5
+    return sum(selected_pos_means) / len(selected_pos_means)

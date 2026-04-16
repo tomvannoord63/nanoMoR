@@ -16,8 +16,8 @@ use_output_norm = True
 output_norm_init = 0.1
 
 # Training
-batch_size = 16
-gradient_accumulation_steps = 8    # effective batch = 128
+batch_size = 4
+gradient_accumulation_steps = 32   # effective batch = 128 (4*32=128, same as before)
 learning_rate = 3e-4
 max_iters = 10000                  # ~2B tokens at batch=128, block=2048
 warmup_iters = 500
