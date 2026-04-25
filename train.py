@@ -78,7 +78,8 @@ def build_config(args) -> SimpleNamespace:
         batch_size=16, gradient_accumulation_steps=8, learning_rate=3e-4,
         max_iters=10000, block_size=2048, vocab_size=49152,
         n_layer=32, n_head=9, n_embd=576, device="mps",
-        tie_weights=False, dropout=0.0,
+        tie_weights=False, dropout=0.0, use_attn_res=False,
+        recursion_injection="none",
     )
     for k, v in defaults.items():
         cfg.setdefault(k, v)
@@ -165,6 +166,16 @@ def setup_optimizer(model: MoRTransformer, cfg) -> torch.optim.Optimizer:
     lm_head_params = list(model.lm_head.parameters())
     router_params = list(model.transformer.routers.parameters())
 
+    # AttnRes pseudo-query params (1D vectors, trained with AdamW)
+    attn_res_params = []
+    if hasattr(model.transformer, 'attn_res'):
+        attn_res_params = list(model.transformer.attn_res.parameters())
+
+    # Injection params (InputInjection or ResidualGate, trained with AdamW)
+    injection_params = []
+    if hasattr(model.transformer, 'injection'):
+        injection_params = list(model.transformer.injection.parameters())
+
     # OutputNorm params (scalar, 1D)
     output_norm_params = []
     for block in [model.transformer.first_layer,
@@ -188,6 +199,8 @@ def setup_optimizer(model: MoRTransformer, cfg) -> torch.optim.Optimizer:
         {id(p) for p in embedding_params}
         | {id(p) for p in lm_head_params}
         | {id(p) for p in router_params}
+        | {id(p) for p in attn_res_params}
+        | {id(p) for p in injection_params}
         | {id(p) for p in output_norm_params}
         | {id(p) for p in matrix_params}
     )
@@ -207,6 +220,18 @@ def setup_optimizer(model: MoRTransformer, cfg) -> torch.optim.Optimizer:
         dict(kind="adamw", params=router_params,
              lr=lr * 0.1, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0),
     ]
+
+    if attn_res_params:
+        param_groups.append(
+            dict(kind="adamw", params=attn_res_params,
+                 lr=lr * 0.1, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0),
+        )
+
+    if injection_params:
+        param_groups.append(
+            dict(kind="adamw", params=injection_params,
+                 lr=lr * 0.1, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0),
+        )
 
     if output_norm_params:
         param_groups.append(
@@ -272,6 +297,8 @@ def main():
         output_norm_init=cfg.output_norm_init,
         dropout=cfg.dropout,
         tie_weights=cfg.tie_weights,
+        use_attn_res=cfg.use_attn_res,
+        recursion_injection=cfg.recursion_injection,
     )
     print0(f"Building MoR model: n_layer={cfg.n_layer}, Nr={cfg.Nr}, "
            f"n_embd={cfg.n_embd}, n_head={cfg.n_head}")
@@ -294,6 +321,12 @@ def main():
     optimizer = setup_optimizer(raw_model, cfg)
     print0(f"Optimizer: MuonAdamW ({len(optimizer.param_groups)} param groups)")
 
+    # GradScaler for fp16 training on CUDA (bf16/fp32 don't need it, MPS doesn't support it)
+    scaler = None
+    if COMPUTE_DTYPE == torch.float16 and device_type == "cuda":
+        scaler = torch.amp.GradScaler()
+        print0("GradScaler enabled for fp16 training")
+
     # Data loaders
     B = cfg.batch_size
     T = cfg.block_size
@@ -315,7 +348,8 @@ def main():
     wandb_run = None
     if cfg.wandb_run:
         import wandb
-        wandb_run = wandb.init(project="nanomor", name=cfg.wandb_run)
+        wandb_run = wandb.init(project="nanomor", name=cfg.wandb_run,
+                               config=vars(cfg))
 
     # Training loop
     print0(f"\nStarting training for {cfg.max_iters} steps...")
@@ -402,14 +436,24 @@ def main():
             _, loss, diag = model(x, targets=y)
             train_loss = loss.detach()
             loss = loss / cfg.gradient_accumulation_steps
-            loss.backward()
+            if scaler is not None:
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
             x, y, _ = next(train_loader)
 
-        # Gradient clipping
+        # Unscale before clipping (fp16) or just clip (bf16/fp32)
+        if scaler is not None:
+            scaler.unscale_(optimizer)
         if cfg.grad_clip > 0:
             nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
 
-        optimizer.step()
+        # Optimizer step
+        if scaler is not None:
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
         model.zero_grad(set_to_none=True)
         dt = time.time() - t0
 

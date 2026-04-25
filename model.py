@@ -80,6 +80,13 @@ class MoRConfig:
     use_output_norm: bool = True
     output_norm_init: float = 0.1
 
+    # RecursionAttnRes (Exp 3 — AttnRes over recursion depth)
+    use_attn_res: bool = False
+
+    # Recursion injection (Exp 4a/4b)
+    # "none" | "input_injection" | "residual_gate"
+    recursion_injection: str = "none"
+
     # Standard
     dropout: float = 0.0
     tie_weights: bool = False   # untied by default (matches nanochat)
@@ -196,7 +203,9 @@ class MLP(nn.Module):
 
     def forward(self, x):
         x = self.c_fc(x)
-        x = F.relu(x).square()
+        # Clamp pre-activation to prevent squared values from exploding
+        # (inspired by DeepSeek-V4's SwiGLU clamping for training stability)
+        x = F.relu(x).square().clamp(max=100.0)
         x = self.c_proj(x)
         return x
 
@@ -233,6 +242,117 @@ class MoRBlock(nn.Module):
         x = x + self.output_norm(self.attn(norm(x), cos, sin, position_ids))
         x = x + self.mlp(norm(x))
         return x
+
+
+# ---------------------------------------------------------------------------
+# RecursionAttnRes — Attention Residuals over recursion depth
+# ---------------------------------------------------------------------------
+
+class RecursionAttnRes(nn.Module):
+    """Attention Residuals over recursion-depth intermediates.
+
+    Replaces fixed residual accumulation with learned pseudo-query attention
+    over preceding recursion states. Before each recursion application, a
+    learned pseudo-query attends over all stored intermediates to produce a
+    weighted combination, giving the model selective access to representations
+    from all prior recursion depths.
+
+    Novel application of Chen et al. "Attention Residuals" (arXiv:2603.15031)
+    to recursion depth in MoR. With Nr=2, only 3-4 states are involved, so
+    Full AttnRes is used (no block approximation needed).
+
+    Pseudo-queries are zero-initialized → uniform weighting at init, which
+    prevents training volatility (per paper ablation). RMSNorm on keys is
+    critical (per paper ablation).
+    """
+    def __init__(self, config: MoRConfig):
+        super().__init__()
+        # Nr queries for recursion steps + 1 for last_layer
+        n_queries = config.Nr + 1
+        self.queries = nn.ParameterList([
+            nn.Parameter(torch.zeros(config.n_embd))
+            for _ in range(n_queries)
+        ])
+
+    def forward(self, query_idx: int, states: List[torch.Tensor]) -> torch.Tensor:
+        """Compute weighted combination of recursion states.
+
+        Args:
+            query_idx: 0..Nr-1 for recursion steps, Nr for last_layer
+            states: list of [B, T, C] tensors from preceding recursion depths
+
+        Returns:
+            [B, T, C] weighted combination of states
+        """
+        if len(states) == 1:
+            return states[0]
+
+        w = self.queries[query_idx]                        # [C]
+        S = torch.stack(states, dim=0)                     # [n_states, B, T, C]
+        S_normed = norm(S)                                 # RMSNorm on keys
+
+        # Score: pseudo-query dot normed state at each (state, batch, position)
+        scores = torch.einsum('c, sbtc -> sbt',
+                              w.to(S_normed.dtype), S_normed)
+        weights = F.softmax(scores, dim=0)                 # [n_states, B, T]
+
+        # Weighted sum of unnormed states
+        return (weights.unsqueeze(-1) * S).sum(dim=0)      # [B, T, C]
+
+
+# ---------------------------------------------------------------------------
+# InputInjection — Exp 4a (OpenMythos/Parcae)
+# ---------------------------------------------------------------------------
+
+class InputInjection(nn.Module):
+    """Inject encoded input at every recursion step.
+
+    Before each recursion block application:
+        h = A * h + B * e
+    where e is the first_layer output (encoded input), A and B are learned
+    per-channel vectors. This prevents representation drift by keeping the
+    original input signal alive throughout recursion.
+
+    Init: A=1, B=0 → identity at init (no injection).
+
+    Based on Parcae (Prairie et al., 2026). For Nr=2 we skip spectral radius
+    constraints; add Parcae-style A = exp(-softplus(a)) for Nr=3+.
+    """
+    def __init__(self, config: MoRConfig):
+        super().__init__()
+        self.A = nn.Parameter(torch.ones(config.n_embd))
+        self.B = nn.Parameter(torch.zeros(config.n_embd))
+
+    def forward(self, h: torch.Tensor, e: torch.Tensor) -> torch.Tensor:
+        return self.A.to(h.dtype) * h + self.B.to(h.dtype) * e
+
+
+# ---------------------------------------------------------------------------
+# ResidualGate — Exp 4b
+# ---------------------------------------------------------------------------
+
+class ResidualGate(nn.Module):
+    """Learned scalar gate mixing current state with encoded input.
+
+    Before each recursion block application:
+        h = (1 - α) * h + α * e
+    where α = sigmoid(gate_logit) and e is the first_layer output.
+
+    Minimal version of "selective access to earlier representations."
+    Gate initialized near 0 (gate_logit=-4 → α≈0.018) so behavior is
+    near-identity at init. One gate per recursion step + 1 for last_layer.
+
+    Gradient for gate_logit: σ'(g) * (e - h), which is non-zero as soon
+    as the recursion block produces non-trivial output.
+    """
+    def __init__(self, config: MoRConfig):
+        super().__init__()
+        n_gates = config.Nr + 1  # Nr recursion steps + 1 for last_layer
+        self.gate_logits = nn.Parameter(torch.full((n_gates,), -4.0))
+
+    def forward(self, h: torch.Tensor, e: torch.Tensor, step: int) -> torch.Tensor:
+        alpha = torch.sigmoid(self.gate_logits[step])
+        return (1 - alpha) * h + alpha * e
 
 
 # ---------------------------------------------------------------------------
@@ -312,6 +432,14 @@ class MoRTransformer(nn.Module):
             last_layer=MoRBlock(config),
         ))
         self.lm_head = Linear(config.n_embd, config.vocab_size, bias=False)
+
+        if config.use_attn_res:
+            self.transformer['attn_res'] = RecursionAttnRes(config)
+
+        if config.recursion_injection == "input_injection":
+            self.transformer['injection'] = InputInjection(config)
+        elif config.recursion_injection == "residual_gate":
+            self.transformer['injection'] = ResidualGate(config)
 
         if config.tie_weights:
             self.transformer.wte.weight = self.lm_head.weight
@@ -396,8 +524,21 @@ class MoRTransformer(nn.Module):
         # ---- Unique first layer (full sequence) ----
         x = self.transformer.first_layer(x, self.cos, self.sin, full_pos)
 
+        # Store encoded input for injection (Exp 4a/4b)
+        has_injection = self.config.recursion_injection != "none"
+        if has_injection:
+            e = x  # first_layer output, stays in the graph
+
         # ---- Recursive middle layers ----
         active_mask = torch.ones(B, T, dtype=torch.bool, device=device)
+        use_attn_res = self.config.use_attn_res
+
+        # Store recursion intermediates for AttnRes (h_0 = after first_layer)
+        # Detached: AttnRes queries learn from snapshots, main CE loss flows
+        # through the normal residual path. Avoids 2.5x throughput regression
+        # from keeping the full graph alive through stored states.
+        if use_attn_res:
+            recursion_states = [x.detach().clone()]
 
         total_aux_loss: torch.Tensor | float = 0.0
         all_scores: List[torch.Tensor] = []
@@ -412,6 +553,22 @@ class MoRTransformer(nn.Module):
 
             x_active = x[:, active_indices, :]           # [B, T_active, C]
             active_positions = full_pos[:, active_indices]  # [B, T_active]
+
+            # AttnRes: replace x_active with weighted combination of prior states.
+            # The last state is the live x_active (keeps gradients flowing);
+            # earlier states are detached snapshots (avoids graph blowup).
+            if use_attn_res and len(recursion_states) > 1:
+                active_states = [s[:, active_indices, :] for s in recursion_states[:-1]]
+                active_states.append(x_active)  # live tensor, not detached
+                x_active = self.transformer.attn_res(r, active_states)
+
+            # Input injection: mix current state with encoded input before block
+            if has_injection:
+                e_active = e[:, active_indices, :]
+                if self.config.recursion_injection == "input_injection":
+                    x_active = self.transformer.injection(x_active, e_active)
+                else:  # residual_gate
+                    x_active = self.transformer.injection(x_active, e_active, step=r)
 
             # Route: decide which tokens continue to next step
             scores, keep_mask, aux_loss = self.transformer.routers[r](
@@ -428,6 +585,10 @@ class MoRTransformer(nn.Module):
 
             # Scatter back to full sequence
             x[:, active_indices, :] = x_active
+
+            # Store state for AttnRes (after scatter, captures full sequence)
+            if use_attn_res:
+                recursion_states.append(x.detach().clone())
 
             # Update active mask for next step
             kept_local = keep_mask[0].nonzero(as_tuple=True)[0]
@@ -447,6 +608,20 @@ class MoRTransformer(nn.Module):
 
             if return_intermediates:
                 intermediates.append(x_active.detach())
+
+        # AttnRes before last layer: attend over all recursion depths.
+        # Replace the last stored state with live x (keeps gradient graph intact
+        # so last_layer gradients flow back through the recursion blocks).
+        if use_attn_res:
+            recursion_states[-1] = x
+            x = self.transformer.attn_res(self.config.Nr, recursion_states)
+
+        # Input injection before last layer
+        if has_injection:
+            if self.config.recursion_injection == "input_injection":
+                x = self.transformer.injection(x, e)
+            else:  # residual_gate
+                x = self.transformer.injection(x, e, step=self.config.Nr)
 
         # ---- Unique last layer (full sequence) ----
         x = self.transformer.last_layer(x, self.cos, self.sin, full_pos)

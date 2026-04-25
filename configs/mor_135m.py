@@ -14,6 +14,8 @@ router_activation = "sigmoid"
 aux_loss_coeff = 0.001
 use_output_norm = True
 output_norm_init = 0.1
+use_attn_res = False
+recursion_injection = "input_injection"  # Exp 4a: OpenMythos/Parcae input injection
 
 # Training
 batch_size = 4
