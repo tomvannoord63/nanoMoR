@@ -1,3 +1,68 @@
+# nanoMoR
+
+**nanoMoR** is a research fork of [karpathy/nanochat](https://github.com/karpathy/nanochat) that adds **Mixture-of-Recursions (MoR)** ([Bae et al. 2025](https://github.com/raymin0223/mixture_of_recursions)) to the nanochat model. The aim is a small, readable implementation in the spirit of nanoGPT. It's a learning project, not a bid to beat frontier models. Everything after the [nanochat](#nanochat) heading below is the original upstream README.
+
+## Goals
+
+**Core question:** at GPT-2 scale (135–360M params), can a recursive transformer with Middle-Cycle weight sharing and expert-choice routing match or beat a vanilla transformer of equal FLOPs, while spending a different amount of compute on each token?
+
+1. **Phase 1 (current):** implement MoR on the nanochat base and validate it against a vanilla baseline.
+2. **Phase 2:** add a DFlash-style block diffusion head (speculative decoding) to a frozen MoR base, conditioned on per-recursion hidden states.
+3. **Phase 3 (future):** treat recursion depth as a planning horizon, for robotics work.
+
+## What's implemented
+
+- **`model.py`: `MoRTransformer`**
+  - **Middle-Cycle sharing:** a unique first layer and a unique last layer, with one shared block cycled `Nr` times between them. MoR-135M with Nr=2 has ~57M non-embedding params, against ~106M for the vanilla model.
+  - **`ExpertChoiceRouter`:** a linear router with a sigmoid output. At each recursion step it picks the top-k tokens to continue; the others exit early. It is trained with an auxiliary BCE loss whose gradient doesn't reach the backbone.
+  - **Attention over active tokens only:** RoPE is indexed by each token's original position, and Flash Attention runs via `is_causal=True`.
+  - **Stability:** OutputNorm with a small init, and relu² activations clamped at 100 (borrowed from DeepSeek-V4).
+  - **Routing diagnostics:** entropy, `position_bias` and per-depth load balance.
+  - **`return_intermediates=True`:** exposes per-recursion hidden states for Phase 2.
+- **Optional experimental modules:** `RecursionAttnRes`, `InputInjection` and `ResidualGate`.
+- **`train.py`:** MuonAdamW (Muon for matrices, Adam for router and embeddings), a cosine LR schedule, a smoke-test mode, wandb logging, and fp16 GradScaler support for older CUDA cards.
+- **`model_vanilla.py`:** a fixed vanilla baseline for fair comparison.
+- **Configs:** `configs/mor_135m.py`, `mor_360m.py`, `vanilla_135m.py`, and hardware variants for MPS, 1080 Ti and RunPod.
+- **`Makefile`:** experiment workflow. See `make smoke`, `make exp EXP=<name> STEPS=<n> WANDB=1`, `make status-exp` and `make routing-exp`.
+
+Full specs are in [`ai-context/`](ai-context/), and agent instructions are in [`CLAUDE.md`](CLAUDE.md).
+
+## Results so far
+
+All runs use the 135M-class config: d=576, 9 heads, Nr=2, Muon, effective batch 128 × 2048 tokens, 2000 steps (~524M tokens), seed 42. They ran on Apple Silicon (MPS) at ~26 hours each. Each result comes from a single seed.
+
+| Run | val_loss | Δ vs vanilla | Verdict |
+|-----|----------|--------------|---------|
+| Vanilla 135M baseline (30 layers) | 3.3846 | | baseline |
+| **Exp 1:** MoR Nr=2, default config | **3.3831** | −0.0015 | keep (best) |
+| Exp 2: `aux_loss_coeff` 0.001 → 0.0001 | 3.3849 | +0.0003 | discard (no effect) |
+| Exp 3: Attention Residuals over recursion depth | 3.4206 | +0.0360 | discard (zero gradient) |
+| Exp 4a: input injection `h = A·h + B·e` | 3.3860 | +0.0014 | neutral (no-op) |
+| Exp 4b: learned residual gate | | | ruled out before training |
+
+**Key findings**
+
+- **MoR matches vanilla at 524M tokens with about half the non-embedding parameters.** The MoR paper reports MoR *trailing* vanilla at 135M with low compute, so reaching parity here is encouraging. The gap is within noise, though, and needs multi-seed confirmation.
+- **Routing is healthy.** Router entropy falls from ~0.60 to ~0.06, meaning the router converges to confident, near-binary decisions. Load balance matches the target `[1.00, 0.50]`, and position bias is ~0.50, so the router isn't choosing tokens by position.
+- **With Muon, the auxiliary loss barely matters.** A 10× smaller `aux_loss_coeff` changed nothing. Muon seems to drive router learning on its own.
+- **Gradients for depth-mixing modules are zero at init.** MoR zero-initialises its output projections, so at init the shared block is the identity and every recursion state is identical. Any module whose gradient depends on differences between states therefore gets exactly zero gradient, and it never recovers. This rules out Attention Residuals over depth (Exp 3) and convex residual gates (Exp 4b). Mechanisms that give each input its own gradient, such as input injection, do work.
+- **Bugs fixed along the way:**
+  - The original `dead_token_ratio` and load-balance metrics were wrong for expert-choice routing and have been replaced.
+  - Materialising an explicit causal mask turned off Flash Attention. Switching to `is_causal=True` raised throughput from 464 to 5,600 tok/s.
+
+## Next steps
+
+- **Run vanilla and MoR to 10k steps (~2B tokens) on CUDA.** The MoR paper says the advantage should appear at this scale.
+- **Run multi-seed validation** on every "keep" result.
+- **Try a few other changes:**
+  - `aux_loss_coeff = 0`
+  - Nr=3
+  - warming up the capacity factor
+  - per-step depth specialisation, such as mHC hyper-connections (DeepSeek-V4) or depth-wise LoRA
+- **Start Phase 2:** the DFlash head.
+
+---
+
 # nanochat
 
 ![nanochat logo](dev/nanochat.png)
